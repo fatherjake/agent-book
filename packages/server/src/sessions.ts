@@ -70,7 +70,7 @@ interface TranscriptInfo {
 const cache = new Map<string, { key: string; info: TranscriptInfo }>();
 
 /** Every transcript on disk by session id (`<projects>/<encoded cwd>/<session id>.jsonl`). */
-function transcriptIndex(): Map<string, string> {
+export function transcriptIndex(): Map<string, string> {
   const out = new Map<string, string>();
   let dirs: string[] = [];
   try {

@@ -3,7 +3,11 @@
  * where the time went, what it cost, and what it changed. All of it comes from the telemetry store.
  *
  *   Turns       events grouped by prompt id: the prompt, Claude's replies, tool calls (subagent work nested
- *               under the subagent), errors, compactions, skills and permission-mode changes
+ *               under the subagent), errors, compactions, skills and permission-mode changes. A subagent
+ *               keeps going after later prompts, so all its work (and cost) stays in the turn it started
+ *               in; a workflow's subagents are grouped under the workflow run, in the turn that started
+ *               the run. Each subagent's description comes from the `.meta.json` Claude Code keeps beside
+ *               the transcript, when it is still there.
  *   Time        wall clock from first to last event. "Working" is the time something was running: the
  *               union of model calls (side calls such as recaps left out), tool calls (the Agent tool
  *               left out: its subagent's own calls are counted) and waits for a permission decision. Each
@@ -16,8 +20,10 @@
  *   Changes     lines added/removed (Claude Code's own metric), each file edited or written with the
  *               edits themselves, commits and pull requests made through Bash
  */
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { TelemetryDb } from './store.js';
-import { listSessions, type SessionSummary } from './sessions.js';
+import { listSessions, transcriptIndex, type SessionSummary } from './sessions.js';
 
 /** Long strings are cut to this many characters in the payload (tool output is fetched on its own). */
 const MAX_TEXT = 4000;
@@ -37,7 +43,25 @@ export interface Tokens {
 export type Item =
   | { kind: 'response'; ts: string; text: string }
   | { kind: 'tool'; ts: string; id: string | null; name: string; label: string; input: string | null; success: boolean; durationMs: number | null; hasOutput: boolean }
-  | { kind: 'subagent'; ts: string; agentId: string; agentType: string | null; tokens: number | null; toolUses: number | null; durationMs: number | null; done: boolean; items: Item[] }
+  | {
+      kind: 'subagent';
+      ts: string;
+      agentId: string;
+      agentType: string | null;
+      /** What it was asked to do, from its meta file (e.g. "verify Phase 3"). */
+      label: string | null;
+      /** The workflow phase it ran in. */
+      phase: string | null;
+      tokens: number | null;
+      toolUses: number | null;
+      durationMs: number | null;
+      costUsd: number;
+      /** It reported back (subagent_completed), or it ran in a workflow, which has no such event. */
+      done: boolean;
+      items: Item[];
+    }
+  /** A workflow run: its subagents, in the order they started. */
+  | { kind: 'workflow'; ts: string; runId: string; name: string | null; costUsd: number; durationMs: number | null; items: Item[] }
   | { kind: 'error'; ts: string; text: string }
   | { kind: 'compaction'; ts: string; trigger: string | null; preTokens: number | null; postTokens: number | null; durationMs: number | null }
   | { kind: 'skill'; ts: string; name: string }
@@ -58,6 +82,10 @@ export interface Turn {
   tokens: Tokens;
   modelCalls: number;
   toolCalls: number;
+  /** Subagents whose work is in this turn, workflow subagents included. */
+  agents: number;
+  /** Names of the workflow runs started in this turn. */
+  workflows: string[];
   items: Item[];
 }
 
@@ -136,6 +164,31 @@ const addTokens = (t: Tokens, a: Record<string, unknown>) => {
   t.cacheRead += num(a.cache_read_tokens) ?? 0;
   t.cacheWrite += num(a.cache_creation_tokens) ?? 0;
 };
+type Meta = { agentType: string | null; description: string | null; phase: string | null };
+
+/** Subagent meta files by agent id: `<session>/subagents/[workflows/<run>/]agent-<id>.meta.json`. */
+function subagentMeta(transcript: string | null): Map<string, Meta> {
+  const out = new Map<string, Meta>();
+  if (!transcript?.endsWith('.jsonl')) return out;
+  const walk = (dir: string, depth: number) => {
+    let names: string[] = [];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const n of names) {
+      const m = n.match(/^agent-(.+)\.meta\.json$/);
+      if (m) {
+        const j = parseJson(readFileSync(join(dir, n), 'utf8'));
+        out.set(m[1], { agentType: str(j.agentType), description: str(j.description), phase: str(j.workflowPhase) });
+      } else if (depth < 3 && !n.includes('.')) walk(join(dir, n), depth + 1);
+    }
+  };
+  walk(join(transcript.slice(0, -'.jsonl'.length), 'subagents'), 0);
+  return out;
+}
+
 const tokenSum = (t: Tokens) => t.input + t.output + t.cacheRead + t.cacheWrite;
 const lines = (s: string | null) => (s ? s.split('\n').length : 0);
 
@@ -309,34 +362,71 @@ export function sessionDetail(db: TelemetryDb, id: string): SessionDetail | null
   const commits: SessionDetail['changes']['commits'] = [];
   const pullRequests: SessionDetail['changes']['pullRequests'] = [];
 
-  const turns = new Map<string, Turn & { last: string; agents: Map<string, Extract<Item, { kind: 'subagent' }>> }>();
-  const turnFor = (e: EventRow) => {
-    if (!e.prompt_id) return null;
-    let t = turns.get(e.prompt_id);
+  type Subagent = Extract<Item, { kind: 'subagent' }>;
+  type Workflow = Extract<Item, { kind: 'workflow' }>;
+  const rows = events.map((e) => ({ e, a: parseJson(e.attrs) }));
+  const runOf = (a: Record<string, any>) => str(a['workflow.run_id']);
+  // A subagent's (or workflow run's) work belongs to the turn its first event fell in.
+  const home = new Map<string, string>();
+  for (const { e, a } of rows) {
+    const aid = str(a.agent_id);
+    if (!aid || !e.prompt_id) continue;
+    const run = runOf(a);
+    if (run && !home.has(`wf:${run}`)) home.set(`wf:${run}`, e.prompt_id);
+    if (!home.has(aid)) home.set(aid, (run && home.get(`wf:${run}`)) || e.prompt_id);
+  }
+  const promptOf = (e: EventRow, a: Record<string, any>) => {
+    const aid = str(a.agent_id);
+    return (aid && home.get(aid)) || e.prompt_id;
+  };
+  const meta = subagentMeta(
+    (db.raw.prepare('SELECT transcript_path FROM sessions WHERE id = ?').get(id) as { transcript_path: string | null } | undefined)?.transcript_path ?? transcriptIndex().get(id) ?? null,
+  );
+
+  const turns = new Map<string, Turn & { groups: Map<string, Subagent>; runs: Map<string, Workflow> }>();
+  const turnFor = (promptId: string | null, ts: string) => {
+    if (!promptId) return null;
+    let t = turns.get(promptId);
     if (!t) {
-      t = { promptId: e.prompt_id, ts: e.ts, prompt: null, promptKind: 'user', promptLabel: null, durationMs: 0, costUsd: 0, tokens: emptyTokens(), modelCalls: 0, toolCalls: 0, items: [], last: e.ts, agents: new Map() };
-      turns.set(e.prompt_id, t);
+      t = { promptId, ts, prompt: null, promptKind: 'user', promptLabel: null, durationMs: 0, costUsd: 0, tokens: emptyTokens(), modelCalls: 0, toolCalls: 0, agents: 0, workflows: [], items: [], groups: new Map(), runs: new Map() };
+      turns.set(promptId, t);
     }
-    const side = SIDE_SOURCES.has(String(parseJson(e.attrs).query_source ?? ''));
-    if (!side && e.ts > t.last) t.last = e.ts;
     return t;
   };
-  /** Subagent work goes into the subagent's group, created where its first event appears. */
-  const push = (t: NonNullable<ReturnType<typeof turnFor>>, agentId: string | null, item: Item) => {
-    if (!agentId) return void t.items.push(item);
-    let g = t.agents.get(agentId);
+  /** Each subagent's first and last event and tokens, for those that never report back. */
+  const seen = new Map<string, { first: string; last: string; tokens: number }>();
+  /** The subagent's group (and its workflow run's), created where its first event appears. */
+  const group = (t: NonNullable<ReturnType<typeof turnFor>>, agentId: string, a: Record<string, any>, ts: string): Subagent => {
+    let g = t.groups.get(agentId);
     if (!g) {
-      g = { kind: 'subagent', ts: item.ts, agentId, agentType: null, tokens: null, toolUses: null, durationMs: null, done: false, items: [] };
-      t.agents.set(agentId, g);
-      t.items.push(g);
+      const m = meta.get(agentId);
+      const run = runOf(a);
+      g = { kind: 'subagent', ts, agentId, agentType: m?.agentType ?? str(a['agent.name']), label: m?.description ?? null, phase: m?.phase ?? null, tokens: null, toolUses: null, durationMs: null, costUsd: 0, done: !!run, items: [] };
+      t.groups.set(agentId, g);
+      if (run) {
+        let w = t.runs.get(run);
+        if (!w) {
+          w = { kind: 'workflow', ts, runId: run, name: str(a['workflow.name']), costUsd: 0, durationMs: null, items: [] };
+          t.runs.set(run, w);
+          t.items.push(w);
+        }
+        w.items.push(g);
+      } else t.items.push(g);
     }
-    g.items.push(item);
+    const s = seen.get(agentId);
+    if (!s) seen.set(agentId, { first: ts, last: ts, tokens: 0 });
+    else if (ts > s.last) s.last = ts;
+    return g;
+  };
+  const push = (t: NonNullable<ReturnType<typeof turnFor>>, agentId: string | null, a: Record<string, any>, item: Item) => {
+    if (!agentId) return void t.items.push(item);
+    group(t, agentId, a, item.ts).items.push(item);
   };
 
-  for (const e of events) {
-    const a = parseJson(e.attrs);
+  for (const { e, a } of rows) {
     const agentId = str(a.agent_id);
-    const t = turnFor(e);
+    const owner = promptOf(e, a);
+    const t = turnFor(owner, e.ts);
     switch (e.name) {
       case 'user_prompt':
         if (t && !agentId) {
@@ -349,7 +439,7 @@ export function sessionDetail(db: TelemetryDb, id: string): SessionDetail | null
         break;
       case 'assistant_response': {
         const text = str(a.response);
-        if (t && text && !SIDE_SOURCES.has(String(a.query_source ?? ''))) push(t, agentId, { kind: 'response', ts: e.ts, text: cut(text, 20_000)! });
+        if (t && text && !SIDE_SOURCES.has(String(a.query_source ?? ''))) push(t, agentId, a, { kind: 'response', ts: e.ts, text: cut(text, 20_000)! });
         break;
       }
       case 'api_request': {
@@ -371,11 +461,18 @@ export function sessionDetail(db: TelemetryDb, id: string): SessionDetail | null
         s.costUsd += cost;
         s.tokens += tokenSum(tk);
         bySource.set(source, s);
-        if (!SIDE_SOURCES.has(source)) pushInterval(intervals, 'model', e.ts, num(a.duration_ms), e.prompt_id);
+        if (!SIDE_SOURCES.has(source)) pushInterval(intervals, 'model', e.ts, num(a.duration_ms), owner);
         if (t) {
           t.costUsd += cost;
           addTokens(t.tokens, a);
           if (!SIDE_SOURCES.has(source)) t.modelCalls++;
+          if (agentId) {
+            group(t, agentId, a, e.ts).costUsd += cost;
+            seen.get(agentId)!.tokens += tokenSum(tk);
+            const run = runOf(a);
+            const w = run ? t.runs.get(run) : undefined;
+            if (w) w.costUsd += cost;
+          }
         }
         break;
       }
@@ -386,12 +483,12 @@ export function sessionDetail(db: TelemetryDb, id: string): SessionDetail | null
         const durationMs = num(a.duration_ms);
         const success = String(a.success) !== 'false';
         const toolUseId = str(a.tool_use_id);
-        if (name !== 'Agent' && name !== 'Task') pushInterval(intervals, 'tool', e.ts, durationMs, e.prompt_id);
-        if (durationMs != null) allTools.push({ id: toolUseId, ts: e.ts, name, label, durationMs, promptId: e.prompt_id });
+        if (name !== 'Agent' && name !== 'Task') pushInterval(intervals, 'tool', e.ts, durationMs, owner);
+        if (durationMs != null) allTools.push({ id: toolUseId, ts: e.ts, name, label, durationMs, promptId: owner });
         if (t) {
           t.toolCalls++;
           const inputText = name === 'Bash' ? str(p.full_command) ?? str(p.command) : Object.keys(p).length ? JSON.stringify(p, null, 2) : null;
-          push(t, agentId, { kind: 'tool', ts: e.ts, id: toolUseId, name, label, input: cut(inputText), success, durationMs, hasOutput: !!toolUseId && toolsWithOutput.has(toolUseId) });
+          push(t, agentId, a, { kind: 'tool', ts: e.ts, id: toolUseId, name, label, input: cut(inputText), success, durationMs, hasOutput: !!toolUseId && toolsWithOutput.has(toolUseId) });
         }
         // What changed
         const path = str(p.file_path) ?? str(p.notebook_path);
@@ -426,27 +523,21 @@ export function sessionDetail(db: TelemetryDb, id: string): SessionDetail | null
       }
       case 'subagent_completed': {
         if (!t) break;
-        const aid = agentId ?? `agent-${e.id}`;
-        let g = t.agents.get(aid);
-        if (!g) {
-          g = { kind: 'subagent', ts: e.ts, agentId: aid, agentType: null, tokens: null, toolUses: null, durationMs: null, done: false, items: [] };
-          t.agents.set(aid, g);
-          t.items.push(g);
-        }
-        Object.assign(g, { agentType: str(a.agent_type), tokens: num(a.total_tokens), toolUses: num(a.total_tool_uses), durationMs: num(a.duration_ms), done: true });
+        const g = group(t, agentId ?? `agent-${e.id}`, a, e.ts);
+        Object.assign(g, { agentType: str(a.agent_type) ?? g.agentType, tokens: num(a.total_tokens), toolUses: num(a.total_tool_uses), durationMs: num(a.duration_ms), done: true });
         break;
       }
       case 'api_error':
-        if (t) push(t, agentId, { kind: 'error', ts: e.ts, text: [str(a.error), num(a.attempt) ? `attempt ${a.attempt}` : null].filter(Boolean).join(' · ') });
+        if (t) push(t, agentId, a, { kind: 'error', ts: e.ts, text: [str(a.error), num(a.attempt) ? `attempt ${a.attempt}` : null].filter(Boolean).join(' · ') });
         break;
       case 'compaction':
-        if (t) push(t, null, { kind: 'compaction', ts: e.ts, trigger: str(a.trigger), preTokens: num(a.pre_tokens), postTokens: num(a.post_tokens), durationMs: num(a.duration_ms) });
+        if (t) push(t, null, a, { kind: 'compaction', ts: e.ts, trigger: str(a.trigger), preTokens: num(a.pre_tokens), postTokens: num(a.post_tokens), durationMs: num(a.duration_ms) });
         break;
       case 'skill_activated':
-        if (t) push(t, agentId, { kind: 'skill', ts: e.ts, name: String(a['skill.name'] ?? 'skill') });
+        if (t) push(t, agentId, a, { kind: 'skill', ts: e.ts, name: String(a['skill.name'] ?? 'skill') });
         break;
       case 'permission_mode_changed':
-        if (t) push(t, null, { kind: 'mode', ts: e.ts, from: str(a.from_mode), to: str(a.to_mode) });
+        if (t) push(t, null, a, { kind: 'mode', ts: e.ts, from: str(a.from_mode), to: str(a.to_mode) });
         break;
     }
   }
@@ -456,6 +547,21 @@ export function sessionDetail(db: TelemetryDb, id: string): SessionDetail | null
     .prepare(`SELECT start_ts, end_ts FROM spans WHERE session_id = ? AND name = 'claude_code.tool.blocked_on_user' AND start_ts IS NOT NULL AND end_ts IS NOT NULL`)
     .all(id) as { start_ts: string; end_ts: string }[];
   for (const b of blocked) intervals.push({ cat: 'permission', start: Date.parse(b.start_ts), end: Date.parse(b.end_ts), promptId: null });
+  // Subagents that never reported back: their own events' span and tokens.
+  for (const t of turns.values()) {
+    for (const g of t.groups.values()) {
+      const s = seen.get(g.agentId);
+      if (!s) continue;
+      g.durationMs ??= Date.parse(s.last) - Date.parse(s.first);
+      g.tokens ??= s.tokens || null;
+    }
+    for (const w of t.runs.values()) {
+      const spans = w.items.map((g) => seen.get((g as Subagent).agentId)).filter((x) => !!x);
+      if (spans.length) w.durationMs = Date.parse(spans.reduce((m, x) => (x.last > m ? x.last : m), spans[0].last)) - Date.parse(w.ts);
+    }
+    t.agents = t.groups.size;
+    t.workflows = [...t.runs.values()].map((w) => w.name ?? w.runId);
+  }
   const turnList = [...turns.values()].filter((t) => t.prompt != null || t.items.length > 0).sort((a, b) => a.ts.localeCompare(b.ts));
   turnList.forEach((t, i) => {
     // Permission spans carry no prompt id: they belong to the turn they fall in.
@@ -495,7 +601,7 @@ export function sessionDetail(db: TelemetryDb, id: string): SessionDetail | null
         .slice(0, 10)
         .map((t) => ({ promptId: t.promptId, ts: t.ts, promptKind: t.promptKind, promptLabel: t.promptLabel, durationMs: t.durationMs })),
     },
-    turns: turnList.map(({ last: _last, agents: _agents, ...t }) => t),
+    turns: turnList.map(({ groups: _groups, runs: _runs, ...t }) => t),
     changes: {
       linesAdded: metric('claude_code.lines_of_code.count', 'type', 'added'),
       linesRemoved: metric('claude_code.lines_of_code.count', 'type', 'removed'),

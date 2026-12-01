@@ -64,7 +64,7 @@ export function findTool(d: SessionDetail, id: string): { tool: ToolItem; turn: 
   const walk = (items: Item[]): ToolItem | null => {
     for (const i of items) {
       if (i.kind === 'tool' && i.id === id) return i;
-      if (i.kind === 'subagent') {
+      if (i.kind === 'subagent' || i.kind === 'workflow') {
         const hit = walk(i.items);
         if (hit) return hit;
       }
@@ -101,7 +101,9 @@ export function describeView(d: SessionDetail | null, v: View, lab: LabState | n
       for (const i of t.items) {
         if (i.kind === 'response') lines.push(`Claude: ${cut(i.text, 1500)}`);
         else if (i.kind === 'tool') lines.push(`Tool ${i.name}: ${cut(i.label, 200)} (${formatMs(i.durationMs)}${i.success ? '' : ', failed'})`);
-        else if (i.kind === 'subagent') lines.push(`Subagent ${i.agentType ?? ''}: ${i.items.length} steps, ${formatMs(i.durationMs)}`);
+        else if (i.kind === 'subagent') lines.push(`Subagent ${i.label ?? i.agentType ?? ''}: ${i.items.length} steps, ${formatMs(i.durationMs)}, ${formatUsd(i.costUsd)}`);
+        else if (i.kind === 'workflow')
+          lines.push(`Workflow ${i.name ?? i.runId}: ${i.items.length} subagents (${i.items.map((g) => (g.kind === 'subagent' ? (g.label ?? g.agentId) : '')).join('; ')}), ${formatMs(i.durationMs)}, ${formatUsd(i.costUsd)}`);
         else if (i.kind === 'error') lines.push(`API error: ${i.text}`);
       }
     }

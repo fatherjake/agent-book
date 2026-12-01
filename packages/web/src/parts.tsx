@@ -3,7 +3,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { Item } from '../../server/src/session-detail';
-import { formatClock, formatDur, formatPercent, formatTokens } from './format';
+import { formatClock, formatDur, formatPercent, formatTokens, formatUsd } from './format';
 
 /** Long text, cut to a few lines until expanded. */
 export function Clamp({ text, lines }: { text: string; lines: number }) {
@@ -84,6 +84,7 @@ export function ToolOutput({ id }: { id: string }) {
 
 type ToolItem = Extract<Item, { kind: 'tool' }>;
 type SubagentItem = Extract<Item, { kind: 'subagent' }>;
+type WorkflowItem = Extract<Item, { kind: 'workflow' }>;
 
 export function ToolRow({ item, onOpen }: { item: ToolItem; onOpen?: (id: string) => void }) {
   const [open, setOpen] = useState(false);
@@ -125,13 +126,33 @@ export function SubagentRow({ item, onOpen }: { item: SubagentItem; onOpen?: (id
       <button className="tool-line" aria-expanded={open} onClick={() => setOpen(!open)}>
         <span className="tool-name">Subagent</span>
         <span className="tool-label">
-          {item.agentType ?? 'agent'} · {n} tool call{n === 1 ? '' : 's'}
+          {item.label ?? item.agentType ?? 'agent'} · {n} tool call{n === 1 ? '' : 's'}
           {item.tokens != null && ` · ${formatTokens(item.tokens)} tok`}
+          {item.costUsd > 0 && ` · ${formatUsd(item.costUsd)}`}
           {!item.done && ' · did not report back'}
+          {item.phase && <span className="chip">{item.phase}</span>}
         </span>
         <span className="dim num nowrap">{formatDur(item.durationMs)}</span>
       </button>
       {open && (item.items.length ? <ItemList items={item.items} onOpen={onOpen} /> : <p className="dim small tool-detail">Its steps weren't recorded.</p>)}
+    </div>
+  );
+}
+
+export function WorkflowRow({ item, onOpen }: { item: WorkflowItem; onOpen?: (id: string) => void }) {
+  const [open, setOpen] = useState(true);
+  const n = item.items.length;
+  return (
+    <div className="tool subagent">
+      <button className="tool-line" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <span className="tool-name">Workflow</span>
+        <span className="tool-label">
+          {item.name ?? item.runId} · {n} agent{n === 1 ? '' : 's'}
+          {item.costUsd > 0 && ` · ${formatUsd(item.costUsd)}`}
+        </span>
+        <span className="dim num nowrap">{formatDur(item.durationMs)}</span>
+      </button>
+      {open && <ItemList items={item.items} onOpen={onOpen} />}
     </div>
   );
 }
@@ -164,6 +185,8 @@ export function ItemList({ items, onOpen }: { items: Item[]; onOpen?: (id: strin
             <ToolRow item={item} onOpen={onOpen} />
           ) : item.kind === 'subagent' ? (
             <SubagentRow item={item} onOpen={onOpen} />
+          ) : item.kind === 'workflow' ? (
+            <WorkflowRow item={item} onOpen={onOpen} />
           ) : item.kind === 'response' ? (
             <div className="item-text">
               <ClampMarkdown text={item.text} lines={6} />

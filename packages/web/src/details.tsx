@@ -124,7 +124,7 @@ function TurnDetail({ d, id, select }: { d: SessionDetail; id: string; select: P
 function Timeline({ items, select }: { items: Item[]; select: Props['select'] }) {
   const blocks: ({ kind: 'item'; item: Item } | { kind: 'run'; items: Item[] })[] = [];
   for (const item of items) {
-    const inRun = item.kind === 'tool' || item.kind === 'subagent' || item.kind === 'error' || item.kind === 'skill';
+    const inRun = item.kind === 'tool' || item.kind === 'subagent' || item.kind === 'workflow' || item.kind === 'error' || item.kind === 'skill';
     const last = blocks[blocks.length - 1];
     if (inRun && last?.kind === 'run') last.items.push(item);
     else if (inRun) blocks.push({ kind: 'run', items: [item] });

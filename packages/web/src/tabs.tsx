@@ -95,7 +95,19 @@ function ConvoTab({ d, sel, select }: TabProps) {
               <td className="r num dim">{i + 1}</td>
               <td className="num nowrap dim">{formatStamp(t.ts)}</td>
               <td className={`nowrap from-${t.promptKind}`}>{t.promptKind === 'user' ? 'you' : t.promptKind === 'task' ? 'task' : 'msg'}</td>
-              <td className="ellipsis wide">{turnLabel(t)}</td>
+              <td className="ellipsis wide">
+                {turnLabel(t)}
+                {t.workflows.map((w) => (
+                  <span key={w} className="chip" title="Workflow started in this turn">
+                    workflow {w}
+                  </span>
+                ))}
+                {t.agents > 0 && (
+                  <span className="chip" title="Subagents whose work is in this turn">
+                    {t.agents} agent{t.agents === 1 ? '' : 's'}
+                  </span>
+                )}
+              </td>
               <td className="r num">{formatDur(t.durationMs)}</td>
               <td className="r num">{formatUsd(t.costUsd)}</td>
               <td className="bar-col">
