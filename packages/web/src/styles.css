@@ -360,6 +360,7 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .button.accept { color: var(--up); background: color-mix(in srgb, var(--up) 12%, transparent); border-color: color-mix(in srgb, var(--up) 35%, transparent); }
 .button.reject { color: var(--down); background: color-mix(in srgb, var(--down) 12%, transparent); border-color: color-mix(in srgb, var(--down) 35%, transparent); }
 .button.accept:hover, .button.accept.on { background: color-mix(in srgb, var(--up) 30%, transparent); border-color: var(--up); }
+.button.decide.on:disabled { opacity: 1; }
 .button.reject:hover, .button.reject.on { background: color-mix(in srgb, var(--down) 30%, transparent); border-color: var(--down); }
 .grid tbody tr.rejected td:not(:last-child) { opacity: 0.45; }
 .grid tbody tr.rejected td:nth-child(2) { text-decoration: line-through; }
@@ -416,3 +417,4 @@ details > summary { cursor: pointer; margin: 4px 0; }
   .stat:nth-child(5) { border-right: none; }
   .facts { grid-template-columns: minmax(0, 1fr); }
 }
+.block { display: block; }

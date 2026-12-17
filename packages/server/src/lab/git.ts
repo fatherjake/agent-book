@@ -92,24 +92,29 @@ function inside(dir: string, file: string): string {
   return abs;
 }
 
-/** Apply edits to a worktree. Each `find` must occur exactly once; an empty `find` appends or creates. */
+/**
+ * One edit applied to a file's text (null when the file doesn't exist). Each `find` must occur exactly
+ * once; an empty `find` appends, or creates the file.
+ */
+export function editText(cur: string | null, e: Edit): string {
+  if (cur === null) {
+    if (e.find) throw new Error(`${e.file}: file doesn't exist`);
+    return e.replace;
+  }
+  if (!e.find) return cur + (cur.endsWith('\n') || !cur ? '' : '\n') + e.replace;
+  const n = cur.split(e.find).length - 1;
+  if (n !== 1) throw new Error(`${e.file}: the text to replace occurs ${n} times (must be exactly once): ${JSON.stringify(e.find.slice(0, 80))}`);
+  return cur.replace(e.find, () => e.replace);
+}
+
+/** Apply edits to a worktree. */
 export function applyEdits(dir: string, edits: Edit[]): void {
   for (const e of edits) {
     const abs = inside(dir, e.file);
-    if (!existsSync(abs)) {
-      if (e.find) throw new Error(`${e.file}: file doesn't exist at the base commit`);
-      mkdirSync(dirname(abs), { recursive: true });
-      writeFileSync(abs, e.replace);
-      continue;
-    }
-    const cur = readFileSync(abs, 'utf8');
-    if (!e.find) {
-      writeFileSync(abs, cur + (cur.endsWith('\n') || !cur ? '' : '\n') + e.replace);
-      continue;
-    }
-    const n = cur.split(e.find).length - 1;
-    if (n !== 1) throw new Error(`${e.file}: the text to replace occurs ${n} times (must be exactly once): ${JSON.stringify(e.find.slice(0, 80))}`);
-    writeFileSync(abs, cur.replace(e.find, () => e.replace));
+    const exists = existsSync(abs);
+    const next = editText(exists ? readFileSync(abs, 'utf8') : null, e);
+    if (!exists) mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, next);
   }
 }
 

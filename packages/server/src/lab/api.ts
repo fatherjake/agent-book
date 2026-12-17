@@ -6,13 +6,15 @@
  *   POST /brief?session=<id>            {task, checks, budgetUsd}: edit the brief (a new version)
  *   POST /run?session=<id>              {suggestion, runs}: have `runs` baseline and candidate runs
  *   POST /stop?session=<id>             {suggestion?}: stop the analysis, or a suggestion's runs
- *   POST /decide?session=<id>           {suggestion, decision: accepted | rejected | null}
+ *   POST /decide?session=<id>           {suggestion, decision: accepted | rejected | null}: accepting writes
+ *                                       the edits into the project, commits and pushes them (apply.ts), once
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { markBusy, markIdle } from '../activity.js';
 import { json, readBody } from '../claude.js';
 import { TelemetryDb } from '../store.js';
 import { startAnalysis } from './analyse.js';
+import { applySuggestion, projectDir } from './apply.js';
 import { requestRuns, settleOrphans, stopRuns } from './evaluate.js';
 import type { HeadlessRun } from './headless.js';
 import { loadLab, updateLab } from './state.js';
@@ -82,18 +84,24 @@ export function createLab() {
 
       if (url.pathname === '/decide') {
         const decision = body.decision === 'accepted' || body.decision === 'rejected' ? body.decision : null;
-        let found = false;
+        const current = loadLab(id);
+        const sug = current.suggestions.find((y) => y.id === body.suggestion);
+        if (!sug) return json(res, 404, { error: 'No such suggestion.' });
+        if (sug.applied && decision !== 'accepted')
+          return json(res, 409, { error: 'This suggestion is already in the project; undo it there (revert its commit, or its edits).' });
+        // Accepting applies the edits first; if they can't be written, nothing is recorded.
+        const applied = decision === 'accepted' && !sug.applied ? applySuggestion(projectDir(current.analysis?.source), sug) : null;
         const s = updateLab(id, (st) => {
           const x = st.suggestions.find((y) => y.id === body.suggestion);
           if (!x) return;
-          found = true;
+          if (applied) x.applied = applied;
           if (decision) Object.assign(x, { decision, decidedAt: new Date().toISOString() });
           else {
             delete x.decision;
             delete x.decidedAt;
           }
         });
-        return found ? json(res, 200, s) : json(res, 404, { error: 'No such suggestion.' });
+        return json(res, 200, s);
       }
 
       if (url.pathname === '/stop') {

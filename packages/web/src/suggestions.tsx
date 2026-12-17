@@ -171,24 +171,30 @@ export function SuggestionsTab({ lab, sel, select }: { lab: Lab; sel: Selection 
   );
 }
 
-/** Run (or Stop), then accept and reject. Clicking the current decision again clears it. */
+/**
+ * Run (or Stop), then accept and reject. Clicking the current decision again clears it. Accepting commits
+ * the edits to the project's main branch, after which the decision is locked.
+ */
 function RunControl({ lab, s, version }: { lab: Lab; s: Suggestion; version: number }) {
   const toggle = (d: 'accepted' | 'rejected') => void lab.decide(s.id, s.decision === d ? null : d);
+  const committed = s.applied ? 'Applied to the project' : null;
   return (
     <span className="run-control">
       <RunButtons lab={lab} s={s} version={version} />
       <button
         className={`button small decide accept${s.decision === 'accepted' ? ' on' : ''}`}
         onClick={() => toggle('accepted')}
+        disabled={!!committed}
         aria-pressed={s.decision === 'accepted'}
         aria-label="Accept"
-        title={s.decision === 'accepted' ? 'Accepted (click to undo)' : 'Accept'}
+        title={committed ?? 'Accept: write these edits into the project, commit them to main and push'}
       >
         ✓
       </button>
       <button
         className={`button small decide reject${s.decision === 'rejected' ? ' on' : ''}`}
         onClick={() => toggle('rejected')}
+        disabled={!!committed}
         aria-pressed={s.decision === 'rejected'}
         aria-label="Reject"
         title={s.decision === 'rejected' ? 'Rejected (click to undo)' : 'Reject'}
@@ -332,6 +338,23 @@ export function SuggestionDetail({ lab, id }: { lab: Lab; id: string }) {
       {x.decision && (
         <p className={`small ${x.decision === 'accepted' ? 'up' : 'down'}`}>
           {x.decision === 'accepted' ? '✓ Accepted' : '✕ Rejected'} {x.decidedAt && <span className="dim">{formatStamp(x.decidedAt)}</span>}
+          {x.applied && (
+            <span className="dim">
+              {' '}
+              · {x.applied.files.length} file{x.applied.files.length === 1 ? '' : 's'} updated in {x.applied.dir}
+              {x.applied.commit && (
+                <>
+                  , committed to {x.applied.branch} as <code>{x.applied.commit.slice(0, 8)}</code>
+                </>
+              )}
+              {x.applied.pushed && <>, pushed to {x.applied.pushed}</>}
+            </span>
+          )}
+          {x.applied?.notes.map((n) => (
+            <span key={n} className="dim block">
+              {n}
+            </span>
+          ))}
         </p>
       )}
       <p>{x.description}</p>

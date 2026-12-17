@@ -39,6 +39,8 @@ export function runHeadless(cwd: string, args: string[], prompt: string, o: { ti
   let stderr = '';
   let toolCalls = 0;
   let final: any = null;
+  let turns = 0;
+  let lastEventAt = 0;
   let timedOut = false;
   const started = Date.now();
 
@@ -49,8 +51,15 @@ export function runHeadless(cwd: string, args: string[], prompt: string, o: { ti
     } catch {
       return;
     }
+    lastEventAt = Date.now();
     if (ev.type === 'assistant') for (const b of ev.message?.content ?? []) if (b?.type === 'tool_use') toolCalls++;
-    if (ev.type === 'result') final = ev;
+    // A run can get more than one prompt (background-task notifications, follow-ups it queues itself),
+    // and each ends with its own result event. Cost and usage there cover the whole session; duration
+    // and turn count only that last prompt, so time is measured here and turns are summed.
+    if (ev.type === 'result') {
+      final = ev;
+      turns += ev.num_turns ?? 0;
+    }
   };
   proc.stdout!.on('data', (chunk: Buffer) => {
     buffer += chunk.toString();
@@ -96,8 +105,9 @@ export function runHeadless(cwd: string, args: string[], prompt: string, o: { ti
         isError: !!r.is_error || timedOut || !final,
         costUsd: r.total_cost_usd ?? 0,
         tokens,
-        durationMs: r.duration_ms ?? Date.now() - started,
-        turns: r.num_turns ?? 0,
+        // Spawn to the last thing it printed, so a process idling until it is killed doesn't count.
+        durationMs: (lastEventAt || Date.now()) - started,
+        turns,
         toolCalls,
         result: typeof r.result === 'string' ? r.result : '',
         structured: r.structured_output ?? null,

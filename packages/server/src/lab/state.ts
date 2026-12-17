@@ -11,6 +11,7 @@
 import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import type { Applied } from './apply.js';
 import type { Source } from './workspace.js';
 
 export const LAB_DIR = () => process.env.AGENT_BOOK_LAB_DIR ?? join(homedir(), '.agent-book', 'lab');
@@ -76,9 +77,11 @@ export interface Suggestion {
   /** The edits as a git diff against the base commit. */
   diff: string;
   runs: Run[];
-  /** Your call on it: accepted or rejected (none while undecided). Recorded only; nothing is applied. */
+  /** Your call on it: accepted or rejected (none while undecided). */
   decision?: 'accepted' | 'rejected';
   decidedAt?: string;
+  /** What accepting did: files written, and the commit and push when they happened. Not undone here. */
+  applied?: Applied;
 }
 
 export interface LabState {

@@ -25,10 +25,18 @@ npm workspaces under `packages/`:
     medians of checks met, cost, tokens, time and tool calls, with differences inside run-to-run noise
     marked ~. Baseline runs are shared by every suggestion.
 
+    *✓ Accept* puts the suggestion into the project, as far as it can go: (1) its edits are written into
+    the project folder (where `main` is checked out, if it is); (2) when that folder is on `main` or
+    `master`, even one with no commits yet, just the edited files are committed as `agent book: <title>`
+    (skipped if one of them already had uncommitted changes, or the folder is on another branch or isn't a
+    repository); (3) the commit is pushed only when the remote's branch is exactly one commit behind, the
+    new one, and never forced; no remote, no push. The detail panel says what happened at each step. Once
+    applied the decision is locked; undo it in the project. *✕ Reject* is only recorded.
+
     Workspaces come from the session, git optional: a git worktree at the commit the session started from
     when its folder is in a repository with history; otherwise a copy of the folder as it is now
     (dependencies and build output left out, up to 300 MB); otherwise, with no folder or one too big to
-    copy, an empty folder. Your own files are never modified; workspaces live in
+    copy, an empty folder. Replays never modify your files (only accepting does); workspaces live in
     `~/.agent-book/lab/worktrees` only while a run goes, and the lab's state is in
     `~/.agent-book/lab/<session>.json` (`packages/server/src/lab/`). The lab's own Claude sessions are left
     out of the session list but open by URL.
